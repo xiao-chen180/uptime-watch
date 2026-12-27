@@ -1,13 +1,13 @@
 # 模板：公开仓库 xiao-chen180/uptime-watch 的 .github/workflows/watch.yml
 # 由 ops/install.sh 首次生成到 /opt/chlly/bin/uptime-watch.yml（不自动推送）。
 # 本文件只依赖 GitHub 托管 runner 自带的 bash / curl / openssl / python3 / gh，不引用主仓库任何代码或数据。
-# 备注：2026-12-28 00:10 CST 重新保存一次（仅注释变更），用于刷新 GitHub schedule 注册；与 uptime-watch 仓库内的 watch.yml 保持同内容。
+# 备注：2026-12-28 00:33 CST 将 cron 从 `*/10 * * * *` 改为 `3,13,23,33,43,53 * * * *`（避开每小时整点的高峰）并重新保存：GitHub 文档建议避开整点，且修改 cron 会触发 schedule 重新注册；与 uptime-watch 仓库内的 watch.yml 保持同内容。
 name: 小屋外部探活
 
 on:
   schedule:
-    # 每 10 分钟一次；GitHub 的 schedule 在高峰期可能延迟 5–20 分钟，属正常现象
-    - cron: '*/10 * * * *'
+    # 每 10 分钟一次（:03 / :13 / … / :53），避开整点高峰；GitHub 的 schedule 仍可能延迟，属正常现象
+    - cron: '3,13,23,33,43,53 * * * *'
   workflow_dispatch:
     inputs:
       force_fail:
