@@ -1,0 +1,455 @@
+# 模板：公开仓库 xiao-chen180/uptime-watch 的 .github/workflows/watch.yml
+# 由 ops/install.sh 首次生成到 /opt/chlly/bin/uptime-watch.yml（不自动推送）。
+# 本文件只依赖 GitHub 托管 runner 自带的 bash / curl / openssl / python3 / gh，不引用主仓库任何代码或数据。
+name: 小屋外部探活
+
+on:
+  schedule:
+    # 每 10 分钟一次；GitHub 的 schedule 在高峰期可能延迟 5–20 分钟，属正常现象
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+    inputs:
+      force_fail:
+        description: '手工模拟一条告警（仅用于验证告警/恢复链路，仅手动触发时生效）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: chlly-uptime-watch
+  cancel-in-progress: false
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SITE: https://chl-ly.xyz
+      HEALTH_KEY: ${{ secrets.HEALTH_KEY }}
+      ALERT_WEBHOOK: ${{ secrets.ALERT_WEBHOOK }}
+      FORCE_FAIL: ${{ github.event_name == 'workflow_dispatch' && inputs.force_fail || 'false' }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      WATCH_USER: xiao-chen180
+    steps:
+      - name: 检出（心跳文件与 Issue 管理）
+        uses: actions/checkout@v4
+
+      - name: 探测站点 / 证书 / 健康接口
+        id: probe
+        shell: bash
+        run: |
+          set -uo pipefail
+          T="${RUNNER_TEMP:-/tmp}/chlly-watch"
+          mkdir -p "$T"
+          echo "探测时间(UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          META_HTTP="$(curl -sS -o "$T/meta.json" -w '%{http_code}' --max-time 10 "$SITE/api/meta" 2>"$T/meta.err")"; CURL_META_RC=$?
+          HEALTH_HTTP="$(curl -sS -o "$T/health.json" -w '%{http_code}' --max-time 10 -H "x-health-key: ${HEALTH_KEY:-}" "$SITE/api/health" 2>"$T/health.err")"; CURL_HEALTH_RC=$?
+          # 独立用 openssl 取证书到期时间（不依赖服务器 health 输出，双保险）
+          : > "$T/cert.notafter"
+          if (echo | timeout 15 openssl s_client -connect chl-ly.xyz:443 -servername chl-ly.xyz 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null) > "$T/cert.raw"; then
+            sed -n 's/^notAfter=//p' "$T/cert.raw" | head -n1 > "$T/cert.notafter"
+          fi
+          echo "meta: curl_rc=$CURL_META_RC http=$META_HTTP | health: curl_rc=$CURL_HEALTH_RC http=$HEALTH_HTTP | cert: $(cat "$T/cert.notafter")"
+          export T SITE FORCE_FAIL CURL_META_RC META_HTTP CURL_HEALTH_RC HEALTH_HTTP
+          export HAS_KEY="$([ -n "${HEALTH_KEY:-}" ] && echo 1 || echo 0)"
+          python3 - <<'PY'
+          import datetime, hashlib, json, os
+
+          T = os.environ["T"]
+          SITE = os.environ["SITE"]
+          now = datetime.datetime.now(datetime.timezone.utc)
+          bj = now + datetime.timedelta(hours=8)
+          iso = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+          bj_str = bj.strftime("%Y-%m-%d %H:%M:%S") + " (UTC+8)"
+
+          def read(p):
+              try:
+                  with open(p, encoding="utf-8", errors="replace") as f:
+                      return f.read()
+              except Exception:
+                  return ""
+
+          def short(s, n=80):
+              s = " ".join(str(s).split())
+              return s if len(s) <= n else s[: n - 1] + "…"
+
+          alerts = []
+          meta_http = os.environ.get("META_HTTP", "000")
+          health_http = os.environ.get("HEALTH_HTTP", "000")
+          meta_rc = int(os.environ.get("CURL_META_RC", "1") or "1")
+          health_rc = int(os.environ.get("CURL_HEALTH_RC", "1") or "1")
+
+          if os.environ.get("HAS_KEY") != "1":
+              alerts.append("watch: 仓库 secret HEALTH_KEY 未配置，无法鉴权访问 /api/health")
+          if meta_rc != 0 or meta_http != "200":
+              alerts.append(f"site: 站点无法访问或 /api/meta 异常（HTTP {meta_http}，curl 退出码 {meta_rc}）")
+
+          health = None
+          health_raw = read(os.path.join(T, "health.json"))
+          if health_rc != 0 or health_http != "200":
+              alerts.append(f"health: /api/health 不可用（HTTP {health_http}，curl 退出码 {health_rc}）")
+          else:
+              try:
+                  health = json.loads(health_raw)
+                  if not isinstance(health, dict):
+                      raise ValueError("not an object")
+              except Exception:
+                  health = None
+                  alerts.append("health: /api/health 返回内容不是合法 JSON，无法解析")
+
+          if isinstance(health, dict) and health.get("ok") is not True:
+              hs = health.get("alerts")
+              hs = [str(x) for x in hs] if isinstance(hs, list) else []
+              alerts.append("health: 健康检查未通过：" + ("；".join(hs) if hs else "ok=false"))
+
+          # 证书到期：openssl 直连结果与 health.cert.daysLeft 取更保守（更小）者
+          cert_days = None
+          cert_err = ""
+          not_after = read(os.path.join(T, "cert.notafter")).strip()
+          if not_after:
+              try:
+                  dt = datetime.datetime.strptime(not_after, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=datetime.timezone.utc)
+                  cert_days = round((dt - now).total_seconds() / 86400.0, 1)
+              except Exception as e:
+                  cert_err = f"无法解析 notAfter={not_after!r}"
+          else:
+              cert_err = "openssl 未取到证书"
+          hcert = health.get("cert") if isinstance(health, dict) else None
+          if isinstance(hcert, dict) and isinstance(hcert.get("daysLeft"), (int, float)):
+              hd = float(hcert["daysLeft"])
+              cert_days = hd if cert_days is None else min(cert_days, hd)
+          if cert_days is None:
+              alerts.append(f"cert: 无法读取 HTTPS 证书到期时间（{cert_err or '未知原因'}）")
+          elif cert_days < 14:
+              alerts.append(f"cert: 证书仅剩 {cert_days:g} 天到期")
+
+          if str(os.environ.get("FORCE_FAIL", "false")).lower() == "true":
+              alerts.append("manual: 手工模拟告警（force_fail）")
+
+          # 公开安全摘要：只保留状态、时间、证书天数、备份/演练时效、磁盘占用；不含服务器路径/密钥
+          hs = {}
+          if isinstance(health, dict):
+              hs["ok"] = health.get("ok")
+              hs["at"] = health.get("at")
+              hs["uptimeSec"] = health.get("uptimeSec")
+              d = health.get("disk") if isinstance(health.get("disk"), dict) else None
+              if d is not None:
+                  hs["diskUsedPct"] = d.get("usedPct")
+                  hs["diskFreeGB"] = d.get("freeGB")
+              c = health.get("cert") if isinstance(health.get("cert"), dict) else None
+              if c is not None:
+                  hs["certDaysLeft"] = c.get("daysLeft")
+                  hs["certNotAfter"] = c.get("notAfter")
+              b = health.get("backup") if isinstance(health.get("backup"), dict) else None
+              if b is not None:
+                  hs["backupOk"] = b.get("ok")
+                  hs["backupLocalAgeH"] = b.get("localAgeH")
+                  hs["backupOffsiteOk"] = b.get("offsiteOk")
+                  hs["backupOffsiteAgeH"] = b.get("offsiteAgeH")
+              r = health.get("drill") if isinstance(health.get("drill"), dict) else None
+              if r is not None:
+                  hs["drillOk"] = r.get("ok")
+                  hs["drillAgeDays"] = r.get("ageDays")
+              m = health.get("monitor") if isinstance(health.get("monitor"), dict) else None
+              if m is not None:
+                  hs["monitorStale"] = m.get("stale")
+                  hs["monitorAgeMin"] = m.get("ageMin")
+              ha = health.get("alerts")
+              hs["healthAlerts"] = [str(x) for x in ha] if isinstance(ha, list) else []
+
+          alert_hash = hashlib.sha256("\n".join(sorted(alerts)).encode("utf-8")).hexdigest()[:16]
+          result = {
+              "ok": len(alerts) == 0,
+              "checkedAt": iso,
+              "checkedAtLocal": bj_str,
+              "site": SITE,
+              "metaHttp": meta_http,
+              "healthHttp": health_http,
+              "certDays": cert_days,
+              "alerts": alerts,
+              "alertHash": alert_hash,
+              "health": hs,
+              "forceFail": str(os.environ.get("FORCE_FAIL", "false")).lower() == "true",
+          }
+          with open(os.path.join(T, "result.json"), "w", encoding="utf-8") as f:
+              json.dump(result, f, ensure_ascii=False, indent=2)
+
+          # 运行摘要（Actions 页面可见）
+          lines = []
+          lines.append("### 小屋外部探活结果")
+          lines.append("")
+          lines.append(f"- 时间：`{iso}` / {bj_str}")
+          lines.append(f"- `/api/meta`：HTTP `{meta_http}`（curl 退出码 {meta_rc}）；`/api/health`：HTTP `{health_http}`（curl 退出码 {health_rc}）")
+          lines.append(f"- 证书剩余：`{cert_days if cert_days is not None else '未知'}` 天")
+          if isinstance(health, dict):
+              d = health.get("disk") if isinstance(health.get("disk"), dict) else {}
+              b = health.get("backup") if isinstance(health.get("backup"), dict) else {}
+              r = health.get("drill") if isinstance(health.get("drill"), dict) else {}
+              m = health.get("monitor") if isinstance(health.get("monitor"), dict) else {}
+              lines.append(f"- 健康：ok=`{health.get('ok')}`；磁盘 `{d.get('usedPct', '?')}%`；备份本地 `{b.get('ok')}` / 异地 `{b.get('offsiteOk')}`；演练 `{r.get('ok')}`；监控陈旧 `{m.get('stale')}`")
+          lines.append("")
+          if alerts:
+              lines.append(f"**告警（{len(alerts)}）**")
+              lines.extend(f"- {a}" for a in alerts)
+          else:
+              lines.append("**无告警 ✅**")
+          with open(os.environ.get("GITHUB_STEP_SUMMARY", os.devnull), "a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+
+          out = os.environ.get("GITHUB_OUTPUT")
+          if out:
+              with open(out, "a", encoding="utf-8") as f:
+                  f.write(f"ok={'true' if result['ok'] else 'false'}\n")
+                  f.write(f"alerts_count={len(alerts)}\n")
+                  f.write(f"alert_hash={alert_hash}\n")
+                  f.write(f"cert_days={cert_days if cert_days is not None else ''}\n")
+
+          print(f"probe result: ok={result['ok']} alerts={len(alerts)} certDays={cert_days} hash={alert_hash}")
+          for a in alerts:
+              print("  ALERT:", a)
+          PY
+
+      - name: 告警/恢复通知与 Issue 管理
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          T="${RUNNER_TEMP:-/tmp}/chlly-watch"
+          export T SITE WATCH_USER
+          python3 - <<'PY'
+          import datetime, json, os, re, subprocess, sys, urllib.parse, urllib.request
+
+          T = os.environ["T"]
+          res = json.load(open(os.path.join(T, "result.json"), encoding="utf-8"))
+          alerts = res.get("alerts") or []
+          ok = bool(res.get("ok"))
+          checked = res.get("checkedAt", "")
+          local = res.get("checkedAtLocal", "")
+          site = res.get("site", "https://chl-ly.xyz")
+          user = os.environ.get("WATCH_USER", "xiao-chen180")
+          hs = res.get("health") or {}
+
+          def run_gh(args, input_text=None):
+              p = subprocess.run(["gh"] + args, input=input_text, text=True, capture_output=True)
+              if p.returncode != 0:
+                  print(f"[warn] gh {' '.join(args[:3])} rc={p.returncode}: {p.stderr.strip()[:300]}", file=sys.stderr)
+              return p
+
+          def summary_lines():
+              out = []
+              out.append(f"- 时间：{checked}（北京时间 {local}）")
+              out.append(f"- 地址：{site}")
+              out.append(f"- 探测：`/api/meta` HTTP {res.get('metaHttp')}；`/api/health` HTTP {res.get('healthHttp')}；证书剩余 {res.get('certDays')} 天")
+              if hs:
+                  def fmt(v):
+                      return "未知" if v is None else str(v)
+                  out.append(
+                      "- 健康摘要：`ok={}`；磁盘 `{}%`（剩余 {} GB）；证书剩余 {} 天；"
+                      "备份本地 `{}`（{:.1f} 小时前）/异地 `{}`（{:.1f} 小时前）；"
+                      "恢复演练 `{}`（{:.1f} 天前）；监控状态陈旧 `{}`".format(
+                          fmt(hs.get("ok")), fmt(hs.get("diskUsedPct")), fmt(hs.get("diskFreeGB")), fmt(hs.get("certDaysLeft")),
+                          fmt(hs.get("backupOk")), float(hs.get("backupLocalAgeH") or 0),
+                          fmt(hs.get("backupOffsiteOk")), float(hs.get("backupOffsiteAgeH") or 0),
+                          fmt(hs.get("drillOk")), float(hs.get("drillAgeDays") or 0),
+                          fmt(hs.get("monitorStale")),
+                      )
+                  )
+              return out
+
+          # ---------- 可选 webhook（与服务器 ops/notify.sh 相同适配规则） ----------
+          def send_webhook(title, text):
+              url = (os.environ.get("ALERT_WEBHOOK") or "").strip()
+              if not url:
+                  return
+              if not (url.startswith("http://") or url.startswith("https://")):
+                  print("[warn] ALERT_WEBHOOK 不是 http(s) 地址，忽略", file=sys.stderr)
+                  return
+              low = url.lower()
+              try:
+                  if "qyapi.weixin.qq.com" in low:
+                      data = json.dumps({"msgtype": "text", "text": {"content": f"{title}\n{text}"}}, ensure_ascii=False).encode()
+                      req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+                  elif "oapi.dingtalk.com" in low:
+                      data = json.dumps({"msgtype": "text", "text": {"content": f"{title}\n{text}"}}, ensure_ascii=False).encode()
+                      req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+                  elif "open.feishu.cn" in low:
+                      data = json.dumps({"msg_type": "text", "content": {"text": f"{title}\n{text}"}}, ensure_ascii=False).encode()
+                      req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+                  elif "sctapi.ftqq.com" in low:
+                      data = urllib.parse.urlencode({"title": title, "desp": text}).encode()
+                      req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/x-www-form-urlencoded"})
+                  elif "api.day.app" in low:
+                      data = json.dumps({"title": title, "body": text, "group": "数据踏实"}, ensure_ascii=False).encode()
+                      req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+                  else:
+                      data = json.dumps({"text": f"{title}\n{text}"}, ensure_ascii=False).encode()
+                      req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+                  with urllib.request.urlopen(req, timeout=10) as r:
+                      body = r.read(300).decode("utf-8", "replace")
+                      print(f"webhook 已发送: HTTP {r.status}")
+                      if r.status >= 300:
+                          print(f"[warn] webhook 返回异常: {body}", file=sys.stderr)
+              except Exception as e:
+                  # webhook 失败不影响 Issue 告警主链路
+                  print(f"[warn] webhook 发送失败（不影响 Issue 告警）: {type(e).__name__}: {e}", file=sys.stderr)
+
+          MARK = re.compile(r"<!--\s*watch-alert-hash:\s*([0-9a-f]+)\s*-->")
+
+          # ---------- 告警 ----------
+          if alerts:
+              cur_hash = res.get("alertHash") or ""
+              first = alerts[0]
+              short = re.sub(r"^[a-z]+:\s*", "", first)
+              title = "⚠️ 小屋告警：" + (short if len(short) <= 42 else short[:41] + "…")
+              body_lines = []
+              body_lines.append(f"**{title}**")
+              body_lines.append("")
+              body_lines.extend(f"- {a}" for a in alerts)
+              body_lines.append("")
+              body_lines.append("**探测摘要**")
+              body_lines.extend(summary_lines())
+              body_lines.append("")
+              body_lines.append(f"@{user} 请查看。持续告警期间本 Issue 只会在告警内容变化或超过 6 小时后追加评论；恢复后会自动评论并关闭。")
+              body_lines.append("")
+              body_lines.append(f"<!-- watch-alert-hash: {cur_hash} -->")
+              body_lines.append(f"<!-- watch-alert-at: {checked} -->")
+              body = "\n".join(body_lines) + "\n"
+
+              p = run_gh(["issue", "list", "--label", "alert", "--state", "open", "--limit", "20", "--json", "number,title,body,updatedAt,createdAt,url"])
+              issues = []
+              if p.returncode == 0 and p.stdout.strip():
+                  try:
+                      issues = json.loads(p.stdout)
+                  except Exception:
+                      issues = []
+              if not issues:
+                  body_file = os.path.join(T, "issue-body.md")
+                  open(body_file, "w", encoding="utf-8").write(body)
+                  run_gh(["label", "create", "alert", "--color", "B60205", "--description", "小屋监控告警（自动维护）"])
+                  cp = run_gh(["issue", "create", "--title", title, "--body-file", body_file, "--label", "alert"])
+                  print("已创建告警 Issue:", cp.stdout.strip() or "(见日志)")
+                  send_webhook(title, "\n".join(f"- {a}" for a in alerts) + "\n\n" + "\n".join(summary_lines()) + f"\n\n@{user} 请查看。")
+              else:
+                  issue = issues[0]
+                  num = issue["number"]
+                  old_body = issue.get("body") or ""
+                  m = MARK.search(old_body)
+                  old_hash = m.group(1) if m else ""
+                  try:
+                      upd = datetime.datetime.strptime(issue.get("updatedAt", ""), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+                      age_h = (datetime.datetime.now(datetime.timezone.utc) - upd).total_seconds() / 3600.0
+                  except Exception:
+                      age_h = 999.0
+                  if old_hash == cur_hash and age_h < 6.0:
+                      print(f"告警持续中（Issue #{num}），内容未变化且 {age_h:.1f} 小时前刚通知过，本次不刷屏。")
+                  else:
+                      why = "告警内容有变化" if old_hash != cur_hash else "已超过 6 小时仍在持续"
+                      c_lines = [f"🔁 告警仍在持续（{why}；{checked} / 北京时间 {local}）", ""]
+                      c_lines.extend(f"- {a}" for a in alerts)
+                      c_lines.append("")
+                      c_lines.extend(summary_lines())
+                      c_lines.append("")
+                      c_lines.append(f"<!-- watch-alert-hash: {cur_hash} -->")
+                      c_lines.append(f"<!-- watch-alert-at: {checked} -->")
+                      cf = os.path.join(T, "issue-comment.md")
+                      open(cf, "w", encoding="utf-8").write("\n".join(c_lines) + "\n")
+                      run_gh(["issue", "comment", str(num), "--body-file", cf])
+                      print(f"已在 Issue #{num} 追加评论（{why}）")
+                  send_webhook(title, "\n".join(f"- {a}" for a in alerts) + "\n\n" + "\n".join(summary_lines()) + f"\n\n@{user} 请查看。")
+          # ---------- 恢复 ----------
+          else:
+              p = run_gh(["issue", "list", "--label", "alert", "--state", "open", "--limit", "20", "--json", "number,title,url"])
+              issues = []
+              if p.returncode == 0 and p.stdout.strip():
+                  try:
+                      issues = json.loads(p.stdout)
+                  except Exception:
+                      issues = []
+              if issues:
+                  for it in issues:
+                      num = it["number"]
+                      c_lines = [f"✅ 已恢复：{checked}（北京时间 {local}）", "", "本次外部探活与健康检查均无告警："]
+                      c_lines.extend(summary_lines())
+                      cf = os.path.join(T, "issue-recovered.md")
+                      open(cf, "w", encoding="utf-8").write("\n".join(c_lines) + "\n")
+                      run_gh(["issue", "comment", str(num), "--body-file", cf])
+                      run_gh(["issue", "close", str(num)])
+                      print(f"Issue #{num} 已评论并关闭（恢复）")
+                  send_webhook("✅ 小屋已恢复", f"恢复时间：{checked}（北京时间 {local}）\n" + "\n".join(summary_lines()))
+              else:
+                  print("无告警，且没有 open 的告警 Issue。")
+          PY
+
+      - name: 心跳保活
+        if: always()
+        shell: bash
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          T="${RUNNER_TEMP:-/tmp}/chlly-watch"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          export T RUN_URL
+          NEED="$(python3 - <<'PY'
+          import datetime, json, os
+          T = os.environ["T"]
+          p = "status/heartbeat.json"
+          try:
+              old = json.load(open(p, encoding="utf-8"))
+          except Exception:
+              old = {}
+          try:
+              res = json.load(open(os.path.join(T, "result.json"), encoding="utf-8"))
+              ok = bool(res.get("ok"))
+              alerts_n = len(res.get("alerts") or [])
+          except Exception:
+              ok = False
+              alerts_n = -1
+          now = datetime.datetime.now(datetime.timezone.utc)
+          old_at = old.get("at")
+          need = False
+          try:
+              t = datetime.datetime.strptime(old_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+              age_h = (now - t).total_seconds() / 3600.0
+          except Exception:
+              age_h = 999.0
+          # 超过 20 小时刷新（保活防 schedule 停用）；ok 状态变化时也刷新，方便人看最近状态
+          if age_h > 20.0 or old.get("ok") != ok or "at" not in old:
+              need = True
+          if need:
+              new = {
+                  "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "ok": ok,
+                  "alerts": alerts_n,
+                  "source": "github-actions",
+                  "run": os.environ.get("RUN_URL", ""),
+              }
+              os.makedirs("status", exist_ok=True)
+              with open(p, "w", encoding="utf-8") as f:
+                  json.dump(new, f, ensure_ascii=False, indent=2)
+                  f.write("\n")
+              print(f"heartbeat updated: at={new['at']} ok={ok} (old age {age_h:.1f}h, old at {old_at})")
+          else:
+              print(f"heartbeat fresh ({age_h:.1f}h, at {old_at})，无需提交")
+          print("NEED=1" if need else "NEED=0")
+          PY
+          )"
+          if echo "$NEED" | grep -q '^NEED=1$'; then
+            git add status/heartbeat.json
+            git commit -m "chore(heartbeat): $(date -u +%Y-%m-%dT%H:%M:%SZ) ok=$(python3 -c 'import json;print(json.load(open("status/heartbeat.json"))["ok"])')" || true
+            pushed=0
+            for i in 1 2 3; do
+              if git push origin HEAD:main; then pushed=1; break; fi
+              git pull --rebase --autostash origin main || true
+              sleep 3
+            done
+            [ "$pushed" = "1" ] && echo "heartbeat 已推送" || echo "[warn] heartbeat 推送失败（不阻塞告警链路，下次运行重试）"
+          fi
