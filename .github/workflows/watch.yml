@@ -1,6 +1,7 @@
 # 模板：公开仓库 xiao-chen180/uptime-watch 的 .github/workflows/watch.yml
 # 由 ops/install.sh 首次生成到 /opt/chlly/bin/uptime-watch.yml（不自动推送）。
 # 本文件只依赖 GitHub 托管 runner 自带的 bash / curl / openssl / python3 / gh，不引用主仓库任何代码或数据。
+# 备注：2026-12-28 00:10 CST 重新保存一次（仅注释变更），用于刷新 GitHub schedule 注册；与 uptime-watch 仓库内的 watch.yml 保持同内容。
 name: 小屋外部探活
 
 on:
