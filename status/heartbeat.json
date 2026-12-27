@@ -1,7 +1,7 @@
 {
-  "at": "2026-12-27T15:30:48Z",
-  "ok": false,
-  "alerts": 1,
+  "at": "2026-12-27T15:31:31Z",
+  "ok": true,
+  "alerts": 0,
   "source": "github-actions",
-  "run": "https://github.com/xiao-chen180/uptime-watch/actions/runs/52130510472"
+  "run": "https://github.com/xiao-chen180/uptime-watch/actions/runs/52130610899"
 }
